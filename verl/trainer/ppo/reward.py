@@ -108,7 +108,7 @@ def get_custom_reward_fn(config: DictConfig) -> Optional[RawRewardFn]:
 
 
 def load_reward_manager(
-    config: DictConfig, tokenizer: Any, num_examine: int, **reward_kwargs: Any
+    config: DictConfig, tokenizer: Any, num_examine: int, rw_name: str, **reward_kwargs: Any
 ) -> AbstractRewardManager:
     """
     Load and initialize a reward manager based on the configuration.
@@ -136,13 +136,17 @@ def load_reward_manager(
     # Note(haibin.lin): For custom reward managers, please make sure they are imported and
     # registered via `verl.workers.reward_manager.register`
     # By default reward_manager is set to naive (NaiveRewardManager)
-    reward_manager_name = config.reward_model.get("reward_manager", "naive")
+    if rw_name:
+        reward_manager_name = rw_name
+        print(f"Using specified reward manager: {reward_manager_name}")
+    else:
+        reward_manager_name = config.reward_model.get("reward_manager", "naive")
     reward_manager_cls = get_reward_manager_cls(reward_manager_name)
 
     if compute_score is None:
         sandbox_config = config.reward_model.get("sandbox_fusion")
         sandbox_url = sandbox_config.get("url") if sandbox_config else None
-        memory_limit_mb = sandbox_config.get("memory_limit_mb", 1024) if sandbox_config else 1024
+        memory_limit_mb = sandbox_config.get("memory_limit_mb", 1024)
         if sandbox_url:
             sandbox_manager = multiprocessing.Manager()
             # Create a semaphore to control concurrent access to the sandbox
@@ -164,6 +168,7 @@ def load_reward_manager(
         reward_fn_key=config.data.reward_fn_key,
         **reward_kwargs,
     )
+
 
 
 @tqbridge(put_data=False)

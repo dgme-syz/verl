@@ -35,6 +35,11 @@ class Role(Enum):
     RefPolicy = 4
     RewardModel = 5
     ActorRolloutRef = 6
+    COMET_0 = 7
+    COMET_1 = 8
+    COMET_2 = 9
+    COMET_3 = 10
+    EMBEDDING = 11
 
     def __str__(self):
         return self._get_role_string()

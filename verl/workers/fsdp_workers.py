@@ -1959,3 +1959,107 @@ class AsyncActorRolloutRefWorker(ActorRolloutRefWorker):
     ) -> list[int]:
         ret = await self.rollout.generate(prompt_ids, sampling_params, request_id, image_data=image_data)
         return ret
+
+# COMET
+
+class COMETWorker(Worker):
+
+    def __init__(self, config):
+        super().__init__()
+        import torch.distributed
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(backend="nccl")
+        self.config = config
+
+        # build device mesh for Ulysses Sequence Parallel
+        world_size = torch.distributed.get_world_size()
+        from torch.distributed.device_mesh import init_device_mesh
+        self.ulysses_device_mesh = None
+        self.ulysses_sequence_parallel_size = self.config.get('ulysses_sequence_parallel_size', 1)
+        dp = world_size // self.ulysses_sequence_parallel_size
+        if self.ulysses_sequence_parallel_size > 1:
+            self.ulysses_device_mesh = init_device_mesh(
+                device_name,
+                mesh_shape=(dp, self.ulysses_sequence_parallel_size),
+                mesh_dim_names=['dp', 'sp']
+            )
+
+        self.ulysses_sharding_manager = FSDPUlyssesShardingManager(self.ulysses_device_mesh)
+         # create training dispatch
+        if self.ulysses_device_mesh is not None:
+            is_collect = self.ulysses_device_mesh["sp"].get_local_rank() == 0
+            self._register_dispatch_collect_info(
+                "comet_rewrad", dp_rank=self.ulysses_device_mesh["dp"].get_local_rank(), is_collect=is_collect
+            )
+        else:
+            self._register_dispatch_collect_info("comet_rewrad", dp_rank=self.rank, is_collect=True)
+
+        # normalize config
+        self.config.forward_micro_batch_size //= (self.ulysses_sequence_parallel_size)
+        print(f"forward_micro_batch_size={self.config.forward_micro_batch_size}<<<<<<<<<<<<<<<<<\n")
+        self.config.forward_micro_batch_size = max(self.config.forward_micro_batch_size, 1)
+
+        # base_tmpdir = os.environ.get("TMPDIR", tempfile.gettempdir())
+        # unique_dir = os.path.join(base_tmpdir, f"tmp_rank{self.rank}_{uuid.uuid4().hex}")
+        # os.makedirs(unique_dir, exist_ok=True)
+        # os.environ["TMPDIR"] = unique_dir
+        # print(f"TMPDIR for rank {self.rank}: {unique_dir}")
+
+
+    @register(dispatch_mode=Dispatch.ONE_TO_ALL)
+    def init_model(self):
+        # This is used to import external_lib into the huggingface systems
+        import_external_libs(self.config.model.get('external_lib', None))
+        if (not self.config["rank0_only"]) or self.rank == 0:
+            from verl.workers.comet import DataParallelCOMET
+            from comet import load_from_checkpoint, download_model
+
+            tokenizer_path = copy_to_local(self.config.tokenizer_path)
+            self.tokenizer = hf_tokenizer(tokenizer_path)
+
+            try:
+                ckpt_path = download_model(self.config.ckpt_path)
+            except Exception:
+                ckpt_path = self.config.ckpt_path
+            self.comet_module = load_from_checkpoint(ckpt_path, reload_hparams=True)
+            self.comet = DataParallelCOMET(config=self.config, comet_module=self.comet_module, tokenizer=self.tokenizer)
+
+            get_torch_device().empty_cache()
+
+    # @register(dispatch_mode=Dispatch.ALL_TO_ALL, execute_mode=Execute.RANK_ZERO)
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_comet_rm(self, data: DataProto):
+
+        data = data.to(device_name)
+        micro_batch_size = self.config.forward_micro_batch_size
+        data.meta_info['micro_batch_size'] = micro_batch_size
+        data.meta_info['use_dynamic_bsz'] = self.config.use_dynamic_bsz
+        # perform forward computation
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data=data)
+            comet_scores = self.comet.compute_comet_rm(data=data)
+            output = DataProto.from_dict(tensors={f'{self.config.model_name}_comet_score': comet_scores}) ## need attention
+            output = self.ulysses_sharding_manager.postprocess_data(data=output)
+        output = output.to('cpu')
+
+        get_torch_device().empty_cache()
+        return output
+
+    # @register(dispatch_mode=Dispatch.ALL_TO_ALL, execute_mode=Execute.RANK_ZERO)
+    @register(dispatch_mode=Dispatch.DP_COMPUTE_PROTO)
+    def compute_valid_comet(self, data: DataProto):
+
+        data = data.to(device_name)
+        micro_batch_size = self.config.forward_micro_batch_size
+        data.meta_info['micro_batch_size'] = micro_batch_size
+        data.meta_info['use_dynamic_bsz'] = self.config.use_dynamic_bsz
+        # perform forward computation
+        with self.ulysses_sharding_manager:
+            data = self.ulysses_sharding_manager.preprocess_data(data=data)
+            comet_scores = self.comet.compute_valid_comet(data=data)
+            output = DataProto.from_dict(tensors={f'{self.config.model_name}_valid': comet_scores})
+            output = self.ulysses_sharding_manager.postprocess_data(data=output)
+        output = output.to('cpu')
+
+        get_torch_device().empty_cache()
+        return output

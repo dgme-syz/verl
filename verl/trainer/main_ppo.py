@@ -197,6 +197,16 @@ class TaskRunner:
 
         resource_pool_manager = ResourcePoolManager(resource_pool_spec=resource_pool_spec, mapping=self.mapping)
         return resource_pool_manager
+    
+    def add_comet_worker(self, config):
+        from verl.trainer.ppo.ray_trainer import Role
+        if config.comet_model.enable:
+            from verl.workers.fsdp_workers import COMETWorker
+            n = len(list(config.comet_model.model_list))
+            for i in range(n):
+                name = getattr(Role, f"COMET_{i}")
+                self.role_worker_mapping[name] = ray.remote(COMETWorker)
+                self.mapping[name] = "global_pool"
 
     def add_reward_model_worker(self, config):
         """Add reward model worker if enabled."""
@@ -255,6 +265,7 @@ class TaskRunner:
 
         actor_rollout_cls, ray_worker_group_cls = self.add_actor_rollout_worker(config)
         self.add_critic_worker(config)
+        self.add_comet_worker(config)
 
         # We should adopt a multi-source reward function here:
         # - for rule-based rm, we directly call a reward score
@@ -290,10 +301,10 @@ class TaskRunner:
 
         # Load the reward manager for training and validation.
         reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=0, **config.reward_model.get("reward_kwargs", {})
+            config, tokenizer, num_examine=0, rw_name=config.reward_model.get("train_reward_manager", None), **config.reward_model.get("reward_kwargs", {})
         )
         val_reward_fn = load_reward_manager(
-            config, tokenizer, num_examine=1, **config.reward_model.get("reward_kwargs", {})
+            config, tokenizer, num_examine=1, rw_name=config.reward_model.get("val_reward_manager", None), **config.reward_model.get("reward_kwargs", {})
         )
 
         resource_pool_manager = self.init_resource_pool_mgr(config)

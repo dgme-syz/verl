@@ -343,6 +343,16 @@ class RayPPOTrainer:
 
         self._create_dataloader(train_dataset, val_dataset, collate_fn, train_sampler)
 
+        self.use_comet = self.config.comet_model.enable
+        if self.use_comet:
+            m_list = list(self.config.comet_model.get("model_list", []))
+            if (n := self.config.comet_model.get("n", 0)) < 0 or len(m_list) <= 0:
+                raise ValueError(f"You wants to use comet model as rm, but use n = {n}, and model_list = {m_list}")
+            if n < len(m_list):
+                print(f"we just use the first {n} models in {m_list} as rm model, all of them will be used to validate.")
+            elif n > len(m_list):
+                raise ValueError(f"You wants to use comet model as rm, but use n = {n}, and model_list = {m_list}, then n > {len(m_list)}")
+
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
         Creates the train and validation dataloaders.
@@ -510,7 +520,7 @@ class RayPPOTrainer:
         self.validation_generations_logger.log(self.config.trainer.logger, samples, self.global_steps)
 
     def _get_gen_batch(self, batch: DataProto) -> DataProto:
-        reward_model_keys = set({"data_source", "reward_model", "extra_info", "uid"}) & batch.non_tensor_batch.keys()
+        reward_model_keys = set({"uid"}) & batch.non_tensor_batch.keys()
 
         # pop those keys for generation
         batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
@@ -592,6 +602,25 @@ class RayPPOTrainer:
 
             # unpad
             test_output_gen_batch = unpad_dataproto(test_output_gen_batch_padded, pad_size=pad_size)
+
+            if self.use_comet:
+                comet_size_divisor = (
+                    self.actor_rollout_wg.world_size
+                    if not self.async_rollout_mode
+                    else self.config.actor_rollout_ref.rollout.agent.num_workers
+                )
+                print(f"Before pad, test output gen batch length: {len(test_output_gen_batch)}")
+                test_output_gen_batch, comet_pad_size = pad_dataproto_to_divisor(test_output_gen_batch, comet_size_divisor)
+                for i in range(len(self.comet_names)):
+                    comet_reward = self.comet_wg_list[i].compute_valid_comet(test_output_gen_batch)
+                    comet_reward = unpad_dataproto(comet_reward, pad_size=comet_pad_size)
+                    model_name = self.comet_names[i]
+                    print(f"Unpad, Comet model {model_name} length: {len(comet_reward)}")
+                    comet_reward_tensor = comet_reward.batch[f'{model_name}_valid']
+                    comet_scores = comet_reward_tensor.sum(-1).cpu().tolist()
+                    reward_extra_infos_dict[f'{model_name}_valid'].extend(comet_scores)
+
+                test_output_gen_batch = unpad_dataproto(test_output_gen_batch, pad_size=comet_pad_size)
 
             print("validation generation end")
 
@@ -713,6 +742,28 @@ class RayPPOTrainer:
             resource_pool = self.resource_pool_manager.get_resource_pool(Role.RewardModel)
             rm_cls = RayClassWithInitArgs(self.role_worker_mapping[Role.RewardModel], config=self.config.reward_model)
             self.resource_pool_to_cls[resource_pool][str(Role.RewardModel)] = rm_cls
+        
+        if self.use_comet:
+            self.comet_names = []
+            from omegaconf import open_dict
+            _n = self.config.comet_model.get("n", 1)
+            n = len(list(self.config.comet_model.model_list))
+            for i in range(n):
+                name = getattr(Role, f"COMET_{i}")
+                resource_pool = self.resource_pool_manager.get_resource_pool(name)
+                comet_cfg = OmegaConf.create(OmegaConf.to_yaml(self.config.comet_model))
+                with open_dict(comet_cfg):
+                    (
+                        comet_cfg.model_name,
+                        comet_cfg.ckpt_path
+                    ) = list(self.config.comet_model.model_list)[i]
+                self.comet_names.append(comet_cfg.model_name)
+                if i + 1 <= _n:
+                    print(f"\033[92muse {comet_cfg.model_name} as our reward+valid model\033[0m")
+                else:
+                    print(f"\033[91muse {comet_cfg.model_name} as our valid model\033[0m")
+                comet_cls = RayClassWithInitArgs(self.role_worker_mapping[name], config=comet_cfg)
+                self.resource_pool_to_cls[resource_pool][str(name)] = comet_cls
 
         # initialize WorkerGroup
         # NOTE: if you want to use a different resource pool for each role, which can support different parallel size,
@@ -759,6 +810,15 @@ class RayPPOTrainer:
         if self.use_rm:
             self.rm_wg = all_wg[str(Role.RewardModel)]
             self.rm_wg.init_model()
+
+        
+        if self.use_comet:
+            self.comet_wg_list = []
+            n = len(self.comet_names)
+            for i in range(n):
+                na = getattr(Role, f"COMET_{i}")
+                self.comet_wg_list.append(all_wg[str(na)])
+                self.comet_wg_list[i].init_model()
 
         # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
         self.actor_rollout_wg = all_wg[str(Role.ActorRollout)]
@@ -1093,6 +1153,15 @@ class RayPPOTrainer:
                         if self.use_rm and "rm_scores" not in batch.batch.keys():
                             reward_tensor = self.rm_wg.compute_rm_score(batch)
                             batch = batch.union(reward_tensor)
+
+                        # compute comet score
+                        if self.use_comet:
+                            m_list = self.config.comet_model.get("model_list", [])
+                            if (n := self.config.comet_model.get("n", 0)) < 0 or len(m_list) <= 0:
+                                raise ValueError(f"You wants to use comet model as rm, but use n = {n}, and model_list = {m_list}")
+                            for i in range(n):
+                                print(f"Training, use {self.comet_names[i]}")
+                                batch = batch.union(self.comet_wg_list[i].compute_comet_rm(batch))
 
                         if self.config.reward_model.launch_reward_fn_async:
                             future_reward = compute_reward_async.remote(
