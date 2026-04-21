@@ -128,7 +128,7 @@ def compute_score(
     resp_token_length: Optional[int] = None,
     max_response_length: Optional[int] = None,
     score_limit: int = 95,
-) -> float:
+) -> Tuple[float, float]:
     """Compute total reward score based on model output and ground truth."""
 
     if max_response_length is None:
@@ -155,7 +155,7 @@ def compute_score(
             logger_obj.info(f"[Answer==Raw]   {answer_text == translation_raw}")
             logger_obj.info(f"[Length]        answer={len(answer_text)}, raw={len(translation_raw)}")
             logger_obj.info("[INFO] Low-quality duplicate, giving 0.0 score.")
-            return 0.0
+            return 0.0, -10
     logger_obj.info("-" * 60 + "\n")
 
     logger_obj.info(" Prompt + Model Output ".center(80, "-"))
@@ -171,7 +171,7 @@ def compute_score(
             f"[response length]: {resp_token_length}\n"
             f"[max response length]: {max_response_length}\n"
         )
-        return -1.0
+        return -1.0, -10
 
     sentence_score, mode = compute_metric(lang_pair, ground_truth, answer_text)
     answer_score = 0.0
@@ -209,7 +209,7 @@ def compute_score(
     logger_obj.info(f"  Total Score  : {total_score:.4f}")
     logger_obj.info("-" * 60 + "\n")
 
-    return total_score
+    return total_score, sentence_score
 
 def compute_score_corpus(
     solution_str: list[str],

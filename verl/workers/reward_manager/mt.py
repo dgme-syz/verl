@@ -103,7 +103,7 @@ class MtTrainRewardManager(AbstractRewardManager):
         printed_data_sources: dict[str, int] = {}
 
         scores_list = []
-
+        seq_score = []
         for i, data_item in enumerate(data):
             # --- Decode tokens ---
 
@@ -136,7 +136,7 @@ class MtTrainRewardManager(AbstractRewardManager):
 
             count[depth] += 1
             # --- Compute reward ---
-            score = self.compute_score(
+            score, sentence_score = self.compute_score(
                 metric_scores=metric_scores,
                 lang_pair=lg_pair,
                 prompt_str=prompt_str,
@@ -146,7 +146,7 @@ class MtTrainRewardManager(AbstractRewardManager):
                 print_ok=count[depth] <= self.print_num,
                 resp_token_length=valid_response_len
             )
-
+            seq_score.append([sentence_score, *metric_scores])
             # score -= log_probs_sum / 50.
             printed_data_sources.setdefault(data_source, 0)
             if printed_data_sources[data_source] < self.num_examine:
@@ -169,6 +169,7 @@ class MtTrainRewardManager(AbstractRewardManager):
 
             reward_tensor[i, valid_response_len - 1] = reward
 
+        reward_extra_info["seq_score"] = seq_score # need pop
         return (
             {"reward_tensor": reward_tensor, "reward_extra_info": reward_extra_info}
             if return_dict

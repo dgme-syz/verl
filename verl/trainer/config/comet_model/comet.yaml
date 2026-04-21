@@ -12,7 +12,7 @@ model:
     min_num_params: 0
     param_offload: false
 model_list:
-  - [wmt23-cometkiwi-da-xl, Unbabel/wmt23-cometkiwi-da-xl]
+  - [wmt23-cometkiwi-da-xl, /home/nfs06/shenyz/models/hub/models--Unbabel--wmt23-cometkiwi-da-xl/snapshots/33858b2239a139d497d9c74952c88b89a8c06213/checkpoints/model.ckpt]
   # - [xcomet-xl, Unbabel/XCOMET-XL]
   # - [xcomet-xl, /home/nfs05/model/XCOMET-XL/checkpoints/model.ckpt]
 

@@ -69,6 +69,7 @@ except ModuleNotFoundError:
     from vllm.v1.worker.worker_base import WorkerWrapperBase
 
 from packaging import version as vs
+from copy import deepcopy
 
 from verl import DataProto
 from verl.third_party.vllm import VLLM_SLEEP_LEVEL, get_version
@@ -201,7 +202,11 @@ class vLLMRollout(BaseRollout):
             )
 
         load_format = "dummy" if config.load_format.startswith("dummy") else config.load_format
-
+        enable_prefix_caching = config.enable_prefix_caching
+        if config.teacher_model_name_or_path is not None:
+            load_format = "auto" # important
+            enable_prefix_caching = False # Two models, so cache may be bad
+        print(f"config.teacher_model_name_or_path: {config.teacher_model_name_or_path} "+"<"*10)
         # copy it to avoid secretly modifying the engine config
         engine_kwargs = config.get("engine_kwargs", {}).get("vllm", {}) or {}
 
@@ -230,6 +235,7 @@ class vLLMRollout(BaseRollout):
 
         self.inference_engine = LLM(
             model=model_path,
+            teacher_model=config.teacher_model_name_or_path,
             enable_sleep_mode=config.free_cache_engine,
             tensor_parallel_size=tensor_parallel_size,
             distributed_executor_backend="external_launcher",
@@ -244,7 +250,7 @@ class vLLMRollout(BaseRollout):
             disable_log_stats=config.disable_log_stats,
             max_num_batched_tokens=max_num_batched_tokens,
             enable_chunked_prefill=config.enable_chunked_prefill,
-            enable_prefix_caching=config.enable_prefix_caching,
+            enable_prefix_caching=enable_prefix_caching,
             trust_remote_code=trust_remote_code,
             seed=config.get("seed", 0),
             **compilation_config,
@@ -351,6 +357,7 @@ class vLLMRollout(BaseRollout):
 
         do_sample = prompts.meta_info.get("do_sample", True)
         is_validate = prompts.meta_info.get("validate", False)
+        alpha = prompts.non_tensor_batch.pop("alpha", [1.0] * len(prompts))
         if not do_sample:
             kwargs = {
                 "best_of": 1,
@@ -380,9 +387,14 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         with self.update_sampling_params(**kwargs):
+            sampling_params = []
+            for a in alpha:
+                temp = deepcopy(self.sampling_params)
+                setattr(temp, "distillation_alpha", a)
+                sampling_params += [temp]
             outputs = self.inference_engine.generate(
                 prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=self.sampling_params,
+                sampling_params=sampling_params,
                 lora_request=lora_requests,
                 use_tqdm=False,
             )

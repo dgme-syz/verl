@@ -16,7 +16,7 @@ rollout_num=72
 num_gpus=2
 datetime=$(date +%Y%m%d_%H%M%S)
 
-model_tag="Qwen3-0.6B-main_en2zh_mt-r1-zero"
+model_tag="Qwen3-0.6B-baseline"
 exp_name="shenyz_bs@${train_batch_size}_n@${rollout_num}_m@${datetime}_@${model_tag}_@${num_gpus}gpus"
 dir=./data
 
@@ -90,7 +90,7 @@ CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.name=vllm \
     actor_rollout_ref.rollout.mode=sync \
     actor_rollout_ref.rollout.enforce_eager=True \
-    actor_rollout_ref.rollout.gpu_memory_utilization=0.70 \
+    actor_rollout_ref.rollout.gpu_memory_utilization=0.60 \
     actor_rollout_ref.rollout.n=${rollout_num} \
     actor_rollout_ref.rollout.val_kwargs.top_k=20 \
     actor_rollout_ref.rollout.val_kwargs.temperature=0.6 \
@@ -114,5 +114,6 @@ CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     trainer.default_local_dir="${exp_name}" \
     trainer.default_hdfs_dir=null \
     trainer.save_freq=$save_freq \
-    trainer.test_freq=10 \
+    trainer.test_freq=5 \
+    trainer.balance_batch=True \
     trainer.total_epochs=15

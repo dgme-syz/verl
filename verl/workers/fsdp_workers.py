@@ -246,7 +246,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 self.config.actor.ppo_micro_batch_size_per_gpu = self.config.actor.ppo_micro_batch_size
 
             if self.config.actor.ppo_micro_batch_size_per_gpu is not None:
-                assert self.config.actor.ppo_mini_batch_size % self.config.actor.ppo_micro_batch_size_per_gpu == 0, (
+                assert self.config.union.enable or self.config.actor.ppo_mini_batch_size % self.config.actor.ppo_micro_batch_size_per_gpu == 0, (
                     f"normalized ppo_mini_batch_size {self.config.actor.ppo_mini_batch_size} should be divisible by "
                     f"ppo_micro_batch_size_per_gpu {self.config.actor.ppo_micro_batch_size_per_gpu}"
                 )
@@ -707,7 +707,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             )
 
         if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["weights"])
+            tags = ["weights"]
+            if self.config.rollout.teacher_model_name_or_path is not None:
+                print("clear teacher_weights "+"<"*10)
+                tags.append("teacher_weights")
+            await self.rollout.resume(tags=tags)
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         if peft_config is not None and getattr(self.rollout, "sleep_level", None) == 2:
@@ -723,7 +727,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         del params, per_tensor_param
         aggressive_empty_cache(force_sync=True)
         if self.config.rollout.free_cache_engine:
-            await self.rollout.resume(tags=["kv_cache"])
+            tags = ["kv_cache"]
+            if self.config.rollout.teacher_model_name_or_path is not None:
+                print("clear teacher_kv_cache "+"<"*10)
+                tags.append("teacher_kv_cache")
+            await self.rollout.resume(tags=tags)
         log_gpu_memory_usage("After resume kv_cache", logger=logger)
 
         self.base_sync_done = True

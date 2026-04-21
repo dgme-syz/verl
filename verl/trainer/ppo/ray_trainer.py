@@ -26,6 +26,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pprint import pprint
 from typing import Optional
+from typing import Any, List, Tuple
 
 import numpy as np
 import ray
@@ -352,6 +353,9 @@ class RayPPOTrainer:
                 print(f"we just use the first {n} models in {m_list} as rm model, all of them will be used to validate.")
             elif n > len(m_list):
                 raise ValueError(f"You wants to use comet model as rm, but use n = {n}, and model_list = {m_list}, then n > {len(m_list)}")
+
+        self.enable_union = self.config.actor_rollout_ref.union.enable
+        assert isinstance(self.enable_union, bool)
 
     def _create_dataloader(self, train_dataset, val_dataset, collate_fn, train_sampler: Optional[Sampler]):
         """
@@ -811,6 +815,9 @@ class RayPPOTrainer:
             self.rm_wg = all_wg[str(Role.RewardModel)]
             self.rm_wg.init_model()
 
+        # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
+        self.actor_rollout_wg = all_wg[str(Role.ActorRollout)]
+        self.actor_rollout_wg.init_model()
         
         if self.use_comet:
             self.comet_wg_list = []
@@ -820,9 +827,6 @@ class RayPPOTrainer:
                 self.comet_wg_list.append(all_wg[str(na)])
                 self.comet_wg_list[i].init_model()
 
-        # we should create rollout at the end so that vllm can have a better estimation of kv cache memory
-        self.actor_rollout_wg = all_wg[str(Role.ActorRollout)]
-        self.actor_rollout_wg.init_model()
 
         # create async rollout manager and request scheduler
         self.async_rollout_mode = False
@@ -1013,6 +1017,8 @@ class RayPPOTrainer:
         )
         metrics.update(global_balance_stats)
 
+        return global_idx
+
     def fit(self):
         """
         The training loop of PPO.
@@ -1083,6 +1089,11 @@ class RayPPOTrainer:
                 batch.non_tensor_batch["uid"] = np.array(
                     [str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object
                 )
+                # give a index
+                print(">"*10+f" Now Got {len(batch.batch)} For Training "+"<"*10)
+                batch.non_tensor_batch["ind"] = np.arange(len(batch.batch))
+                if self.enable_union:
+                    batch_backup = deepcopy(batch)
 
                 gen_batch = self._get_gen_batch(batch)
 
@@ -1095,6 +1106,7 @@ class RayPPOTrainer:
                 is_last_step = self.global_steps >= self.total_training_steps
                 with marked_timer("step", timing_raw):
                     # generate a batch
+                    
                     with marked_timer("gen", timing_raw, color="red"):
                         if not self.async_rollout_mode:
                             gen_batch_output = self.actor_rollout_wg.generate_sequences(gen_batch_output)
@@ -1136,17 +1148,17 @@ class RayPPOTrainer:
                     batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
                     batch = batch.union(gen_batch_output)
 
-                    if "response_mask" not in batch.batch.keys():
-                        batch.batch["response_mask"] = compute_response_mask(batch)
-                    # Balance the number of valid tokens across DP ranks.
-                    # NOTE: This usually changes the order of data in the `batch`,
-                    # which won't affect the advantage calculation (since it's based on uid),
-                    # but might affect the loss calculation (due to the change of mini-batching).
-                    if self.config.trainer.balance_batch:
-                        self._balance_batch(batch, metrics=metrics)
-
-                    # compute global_valid tokens
-                    batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
+                    # if "response_mask" not in batch.batch.keys():
+                    #     batch.batch["response_mask"] = compute_response_mask(batch)
+                    # # Balance the number of valid tokens across DP ranks.
+                    # # NOTE: This usually changes the order of data in the `batch`,
+                    # # which won't affect the advantage calculation (since it's based on uid),
+                    # # but might affect the loss calculation (due to the change of mini-batching).
+                    # if self.config.trainer.balance_batch:
+                    #     self._balance_batch(batch, metrics=metrics)
+                    # print(batch[:2])
+                    # # compute global_valid tokens
+                    # batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
                     with marked_timer("reward", timing_raw, color="yellow"):
                         # compute reward model score
@@ -1169,7 +1181,31 @@ class RayPPOTrainer:
                             )
                         else:
                             reward_tensor, reward_extra_infos_dict = compute_reward(batch, self.reward_fn)
+                            seq_score = reward_extra_infos_dict.pop("seq_score", [])
+                            if len(seq_score) == 0:
+                                print(">"*10+" Use sum of scores as seq_score "+"<"*10)
+                                seq_score = reward_tensor.sum(-1).cpu().tolist()
+                                seq_score = [[s] for s in seq_score]
+                    
+                    if self.enable_union:
+                        pass_batch, resample_reward_tensor = self.resample(batch, batch_backup, seq_score, timing_raw)
+                        # print(batch[0], pass_batch[0])
+                        batch = DataProto.concat([batch, pass_batch])
+                        reward_tensor = torch.cat([reward_tensor, resample_reward_tensor], dim=0)
 
+                    if "response_mask" not in batch.batch.keys():
+                        batch.batch["response_mask"] = compute_response_mask(batch)
+                    # Balance the number of valid tokens across DP ranks.
+                    # NOTE: This usually changes the order of data in the `batch`,
+                    # which won't affect the advantage calculation (since it's based on uid),
+                    # but might affect the loss calculation (due to the change of mini-batching).
+                    if self.config.trainer.balance_batch:
+                        global_index = self._balance_batch(batch, metrics=metrics).detach().numpy()
+                        # [!important] reorder reward_tensor
+                        reward_tensor = reward_tensor[global_index]
+
+                    # compute global_valid tokens
+                    batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
                     # Operating Mode Selection:
                     # - Bypass mode: Sets old_log_probs = rollout_log_probs (2 policies: π_rollout, π_θ)
                     # - Decoupled mode: Recomputes old_log_probs as proximal anchor (3 policies: π_rollout, π_old, π_θ)
@@ -1177,6 +1213,7 @@ class RayPPOTrainer:
                     rollout_corr_config = self.config.algorithm.get("rollout_correction", None)
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
+                        print(">"*10+" Bypass recomputing old_log_probs, use rollout_log_probs directly "+"<"*10)
                         from verl.trainer.ppo.rollout_corr_helper import apply_rollout_correction
 
                         apply_rollout_correction(
@@ -1184,6 +1221,7 @@ class RayPPOTrainer:
                             rollout_corr_config=rollout_corr_config,
                             policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
                         )
+                        batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
                     else:  # Recompute old_log_probs
                         with marked_timer("old_log_prob", timing_raw, color="blue"):
                             old_log_prob = self.actor_rollout_wg.compute_log_prob(batch)
@@ -1382,3 +1420,126 @@ class RayPPOTrainer:
                 if hasattr(self.train_dataset, "on_batch_end"):
                     # The dataset may be changed after each training batch
                     self.train_dataset.on_batch_end(batch=batch)
+    
+    def resample(self, batch: DataProto, batch_backup: DataProto, seq_score: List[List[float]], timing_raw: Any) -> Tuple[DataProto, torch.Tensor]:
+        index = batch.non_tensor_batch.get("ind")
+        score_dim = len(seq_score[0])
+        assert(all(len(x) == score_dim for x in seq_score))
+
+        best_score = defaultdict(lambda: (-1000000,) * score_dim)
+        strategy = self.config.actor_rollout_ref.union.strategy
+        for ind, score in zip(index, seq_score):  # Fixed: was enumerate(index, seq_score)
+            if strategy == "sum":
+                best_score[ind] = max(best_score[ind], (sum(score),))
+            elif strategy == "every":
+                b_sc = list(best_score[ind])
+                for i in range(score_dim):
+                    b_sc[i] = max(b_sc[i], score[i])
+                best_score[ind] = tuple(b_sc)
+
+        print(">"*10+f" Now Got {len(batch.batch)} Samples "+"<"*10)
+        if self.enable_union:
+            print(">" * 20 + f" Got {len(batch.batch)} Samples " + "<" * 20)
+            with marked_timer("ReSample", timing_raw, color="yellow"):
+                B = len(batch_backup)
+                alphas = sorted(list(self.config.actor_rollout_ref.union.alpha), reverse=True)
+                K = len(alphas)
+                alpha_schedule = np.tile(alphas, (B, 1)).T # K x B
+
+                # Create K copies of the batch for different alphas
+                # Note: Each batch will be processed with a different alpha value
+                # expanded_batches = [deepcopy(batch_backup) for k in range(K)]
+                # x = DataProto.concat(expanded_batches)
+                x = batch_backup.repeat(repeat_times=K, interleave=False)
+                size_divisor = (
+                    self.actor_rollout_wg.world_size
+                    if not self.async_rollout_mode
+                    else self.config.actor_rollout_ref.rollout.agent.num_workers
+                )
+                x.non_tensor_batch["alpha"] = alpha_schedule.flatten()
+                x, pad_size = pad_dataproto_to_divisor(x, size_divisor)
+                gen_batch = self._get_gen_batch(x)
+                gen_batch = self.actor_rollout_wg.generate_sequences(gen_batch)
+                x = x.union(gen_batch)
+
+                with marked_timer("Recalc_reward", timing_raw, color="yellow"):
+                    # compute reward model score
+                    if self.use_rm and "rm_scores" not in x.batch.keys():
+                        reward_tensor_ = self.rm_wg.compute_rm_score(x)
+                        x = x.union(reward_tensor_)
+
+                    # compute comet score
+                    if self.use_comet:
+                        m_list = self.config.comet_model.get("model_list", [])
+                        if (n := self.config.comet_model.get("n", 0)) < 0 or len(m_list) <= 0:
+                            raise ValueError(f"You wants to use comet model as rm, but use n = {n}, and model_list = {m_list}")
+                        for i in range(n):
+                            print(f"Training, use {self.comet_names[i]}")
+                            x = x.union(self.comet_wg_list[i].compute_comet_rm(x))
+
+
+                    if self.config.reward_model.launch_reward_fn_async:
+                        raise NotImplementedError("launch_reward_fn_async not implemented.")
+                    else:
+                        reroll_reward_tensor, reward_extra_infos_dict = compute_reward(x, self.reward_fn)
+                        seq_score = reward_extra_infos_dict.pop("seq_score", [])
+                        if len(seq_score) == 0:
+                            print(">"*10+" Use sum of scores as seq_score "+"<"*10)
+                            seq_score = reroll_reward_tensor.sum(-1).cpu().tolist()
+                            seq_score = [[s] for s in seq_score]
+
+                total = len(seq_score) - pad_size
+                x = x[:total]
+                seq_score = list(seq_score[:total])
+                compare_score = []
+                for ind in x.non_tensor_batch["ind"]:
+                    compare_score += [best_score[ind]]
+                if strategy == "sum":
+                    mask = np.array([
+                        sum(t1) > t2[0]
+                        for t1, t2 in zip(seq_score, compare_score)
+                    ]).reshape(K, B).transpose(1, 0)
+                else:  # "every"
+                    mask = np.array([
+                        all(a > b for a, b in zip(t1, t2))
+                        for t1, t2 in zip(seq_score, compare_score)
+                    ]).reshape(K, B).transpose(1, 0)
+                # Track which samples have improved solutions
+                chosen_idx = np.full(B, 0, dtype=int)  # Default to largest alpha (idx=0)
+                improved_mask = np.zeros(B, dtype=bool)
+
+                for i in range(B):
+                    valid = np.where(mask[i])[0]
+                    if len(valid) > 0:
+                        chosen_idx[i] = valid[0]  # Choose largest alpha first (if exists)
+                        improved_mask[i] = True
+                    # If no valid solution, chosen_idx[i] stays 0 (largest alpha)
+
+                # Debug: print current scores, previous best scores, and alpha
+                print(f"[DEBUG] alphas = {alphas}")
+                print(f"[DEBUG] Current vs Best scores (first 3 samples):")
+                for i in range(min(3, B)):
+                    # Layout: x[0:B] has alpha[0], x[B:2B] has alpha[1], etc.
+                    # So seq_score[i + j*B] corresponds to sample i with alpha[j]
+                    current_scores = [seq_score[i + j * B] for j in range(K)]
+                    print(f"  sample {i}:")
+                    print(f"    current (per alpha): {current_scores}")
+                    print(f"    best (prev highest): {compare_score[i]}")
+                    print(f"    chosen_alpha: {alphas[chosen_idx[i]]}")
+
+                print(f"{improved_mask.sum()}/{B} samples have improved solutions.")
+                # Include all samples: improved ones + ones with largest alpha as fallback
+                flat_indices = chosen_idx * B + np.arange(B)
+                pass_batch = x[flat_indices]
+                # alpha poped in generate_sequences
+                # pass_batch.non_tensor_batch.pop("alpha")
+
+                reroll_reward_tensor = reroll_reward_tensor[flat_indices]
+
+                # combine, not combine reward_extra_infos_dict
+                pass_batch.meta_info = {}
+                # batch = DataProto.concat([batch, pass_batch])
+                # reward_tensor = torch.cat([reward_tensor, reroll_reward_tensor], dim=0)
+            print("Finish")
+            print(f"> Choose alpha:\n{np.array(alphas)[chosen_idx]}")
+            return pass_batch, reroll_reward_tensor

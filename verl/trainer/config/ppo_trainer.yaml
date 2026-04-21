@@ -20,6 +20,7 @@ defaults:
 
   # Rollout model config.
   - rollout@actor_rollout_ref.rollout: rollout
+  - union@actor_rollout_ref.union: union
 
   # Model config.
   - model@actor_rollout_ref.model: hf_model

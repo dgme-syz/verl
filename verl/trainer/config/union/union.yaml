@@ -1,0 +1,10 @@
+enable: false
+teacher_model_name_or_path: null
+
+alpha: [1.0, 0.8, 0.6, 0.4, 0.2, 0.1]
+# "sum" or "every"
+strategy: sum
+# one sample and one alpha, try sample_times
+sample_times: 1
+# one sample, select num_resample_per_sample and add batch
+num_resample_per_sample: 1
