@@ -13,12 +13,15 @@ project_name="main"
 save_freq=200
 
 train_batch_size=128
-rollout_num=71
-num_gpus=4
+rollout_num=64
+num_gpus=2
 datetime=$(date +%Y%m%d_%H%M%S)
 
+sample_times=16
+num_resample_per_sample=8
+
 model_tag="Qwen3-0.6B-srpo"
-exp_name="shenyz_bs@${train_batch_size}_n@${rollout_num}_m@${datetime}_@${model_tag}_@${num_gpus}gpus"
+exp_name="shenyz_bs@${train_batch_size}_n@${rollout_num}_m@${datetime}_@${model_tag}_@${num_gpus}gpus_@${sample_times}_sample_times@${num_resample_per_sample}_num_resample_per_sample@${teacher_model_path}_teacher_model_path"
 dir=./data
 
 train_file_path="[$dir/train/train_mixed_en-zh_CN.parquet]"
@@ -40,7 +43,7 @@ dummy_hold_time=120
 
 get_free_gpus () {
     nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits \
-    | awk -F',' '$2 < 2000 {print $1}'
+    | awk -F',' '$2 < 800 {print $1}'
 }
 
 ########################################
@@ -64,13 +67,14 @@ do
 done
 
 export CUDA_VISIBLE_DEVICES=$selected
-
+export VERL_LOGGING_LEVEL=DEBUG
 ########################################
 # 启动训练
 ########################################
 
-# actor_rollout_ref.rollout.calculate_log_probs=True \
 # ++algorithm.rollout_correction.bypass_mode=True \
+# actor_rollout_ref.rollout.calculate_log_probs=True \
+# actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode \
 
 CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     algorithm.adv_estimator=grpo \
@@ -83,8 +87,10 @@ CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.union.enable=True \
     actor_rollout_ref.union.teacher_model_name_or_path=$teacher_model_path \
     actor_rollout_ref.union.strategy=every \
+    actor_rollout_ref.union.sample_times=$sample_times \
+    actor_rollout_ref.union.num_resample_per_sample=$num_resample_per_sample \
     actor_rollout_ref.model.path=$model_path \
-    actor_rollout_ref.actor.optim.lr=5e-7 \
+    actor_rollout_ref.actor.optim.lr=1e-6 \
     actor_rollout_ref.model.use_remove_padding=True \
     actor_rollout_ref.actor.ppo_mini_batch_size=$ppo_mini_batch_size \
     actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=$ppo_micro_batch_size_per_gpu \
@@ -115,7 +121,7 @@ CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     custom_reward_function.path="verl/utils/reward_score/mt_score.py" \
     custom_reward_function.name="compute_score" \
     trainer.val_before_train=True \
-    trainer.logger="[console,tensorboard]" \
+    trainer.logger="[console,tensorboard,wandb]" \
     trainer.project_name=$project_name \
     trainer.experiment_name="${exp_name}" \
     trainer.n_gpus_per_node=$num_gpus \
@@ -124,4 +130,4 @@ CUDA_VISIBLE_DEVICES=$selected python3 -m verl.trainer.main_ppo \
     trainer.default_hdfs_dir=null \
     trainer.save_freq=$save_freq \
     trainer.test_freq=5 \
-    trainer.total_epochs=15
+    trainer.total_epochs=50

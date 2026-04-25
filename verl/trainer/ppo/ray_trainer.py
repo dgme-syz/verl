@@ -1214,9 +1214,9 @@ class RayPPOTrainer:
                     bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
                     if bypass_recomputing_logprobs:  # Use `rollout_log_probs`
                         print(">"*10+" Bypass recomputing old_log_probs, use rollout_log_probs directly "+"<"*10)
-                        from verl.trainer.ppo.rollout_corr_helper import apply_rollout_correction
+                        from verl.trainer.ppo.rollout_corr_helper import apply_bypass_mode
 
-                        apply_rollout_correction(
+                        apply_bypass_mode(
                             batch=batch,
                             rollout_corr_config=rollout_corr_config,
                             policy_loss_config=self.config.actor_rollout_ref.actor.policy_loss,
@@ -1445,12 +1445,15 @@ class RayPPOTrainer:
                 alphas = sorted(list(self.config.actor_rollout_ref.union.alpha), reverse=True)
                 K = len(alphas)
                 alpha_schedule = np.tile(alphas, (B, 1)).T # K x B
-
-                # Create K copies of the batch for different alphas
-                # Note: Each batch will be processed with a different alpha value
-                # expanded_batches = [deepcopy(batch_backup) for k in range(K)]
-                # x = DataProto.concat(expanded_batches)
                 x = batch_backup.repeat(repeat_times=K, interleave=False)
+
+                sample_times = self.config.actor_rollout_ref.union.sample_times
+                if sample_times != 1:
+                    # try more
+                    alpha_schedule = np.repeat(alpha_schedule, sample_times, axis=0)
+                    K *= sample_times
+                    x = batch_backup.repeat(repeat_times=K, interleave=False)
+
                 size_divisor = (
                     self.actor_rollout_wg.world_size
                     if not self.async_rollout_mode
@@ -1494,25 +1497,42 @@ class RayPPOTrainer:
                 compare_score = []
                 for ind in x.non_tensor_batch["ind"]:
                     compare_score += [best_score[ind]]
-                if strategy == "sum":
-                    mask = np.array([
-                        sum(t1) > t2[0]
-                        for t1, t2 in zip(seq_score, compare_score)
-                    ]).reshape(K, B).transpose(1, 0)
-                else:  # "every"
-                    mask = np.array([
-                        all(a > b for a, b in zip(t1, t2))
-                        for t1, t2 in zip(seq_score, compare_score)
-                    ]).reshape(K, B).transpose(1, 0)
+                mask_sum = np.array([
+                    sum(t1) > t2[0]
+                    for t1, t2 in zip(seq_score, compare_score)
+                ]).reshape(K, B).transpose(1, 0)
+                mask_every = np.array([
+                    all(a > b for a, b in zip(t1, t2))
+                    for t1, t2 in zip(seq_score, compare_score)
+                ]).reshape(K, B).transpose(1, 0)
                 # Track which samples have improved solutions
-                chosen_idx = np.full(B, 0, dtype=int)  # Default to largest alpha (idx=0)
+                # select more
+                num_resample_per_sample = self.config.actor_rollout_ref.union.num_resample_per_sample
+                chosen_idx = np.full((B, num_resample_per_sample), 0, dtype=int)  # Default to largest alpha (idx=0)
                 improved_mask = np.zeros(B, dtype=bool)
 
                 for i in range(B):
-                    valid = np.where(mask[i])[0]
-                    if len(valid) > 0:
-                        chosen_idx[i] = valid[0]  # Choose largest alpha first (if exists)
-                        improved_mask[i] = True
+                    start_idx = 0
+                    if strategy == "every":
+                        valid = np.where(mask_every[i])[0]
+                        if len(valid) > 0:
+                            chosen_len = min(num_resample_per_sample - start_idx, len(valid))
+                            chosen_idx[i, start_idx : start_idx + chosen_len] = valid[:chosen_len] % len(alphas)
+                            improved_mask[i] = True
+                            start_idx += chosen_len
+                        assert np.all(mask_every[i] <= mask_sum[i])
+                        mask_sum[i] = mask_sum[i] & (~mask_every[i])
+
+                    # sum mode used to ensure the lowest quality
+                    if start_idx < num_resample_per_sample:
+                        # fall back to sum
+                        valid = np.where(mask_sum[i])[0]
+                        if len(valid) > 0:
+                            chosen_len = min(num_resample_per_sample - start_idx, len(valid))
+                            chosen_idx[i, start_idx : start_idx + chosen_len] = valid[:chosen_len] % len(alphas)
+                            improved_mask[i] = True
+                            start_idx += chosen_len
+                    
                     # If no valid solution, chosen_idx[i] stays 0 (largest alpha)
 
                 # Debug: print current scores, previous best scores, and alpha
@@ -1525,15 +1545,15 @@ class RayPPOTrainer:
                     print(f"  sample {i}:")
                     print(f"    current (per alpha): {current_scores}")
                     print(f"    best (prev highest): {compare_score[i]}")
-                    print(f"    chosen_alpha: {alphas[chosen_idx[i]]}")
+                    print(f"    chosen_idx: {chosen_idx[i]}")
+                    print(f"    chosen_alpha: {np.array(alphas)[chosen_idx[i]]}")
 
                 print(f"{improved_mask.sum()}/{B} samples have improved solutions.")
                 # Include all samples: improved ones + ones with largest alpha as fallback
-                flat_indices = chosen_idx * B + np.arange(B)
+                flat_indices = (chosen_idx * B + np.repeat(np.arange(B)[:, None], num_resample_per_sample, axis=1)).flatten()
                 pass_batch = x[flat_indices]
                 # alpha poped in generate_sequences
                 # pass_batch.non_tensor_batch.pop("alpha")
-
                 reroll_reward_tensor = reroll_reward_tensor[flat_indices]
 
                 # combine, not combine reward_extra_infos_dict
@@ -1541,5 +1561,6 @@ class RayPPOTrainer:
                 # batch = DataProto.concat([batch, pass_batch])
                 # reward_tensor = torch.cat([reward_tensor, reroll_reward_tensor], dim=0)
             print("Finish")
-            print(f"> Choose alpha:\n{np.array(alphas)[chosen_idx]}")
+            flat_chosen_idx = chosen_idx.flatten()
+            print(f"> Choose alpha (for {len(flat_chosen_idx)}):\n{np.array(alphas)[flat_chosen_idx][:min(len(flat_chosen_idx), 300)]}")
             return pass_batch, reroll_reward_tensor

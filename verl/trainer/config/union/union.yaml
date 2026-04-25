@@ -1,7 +1,8 @@
 enable: false
 teacher_model_name_or_path: null
 
-alpha: [1.0, 0.8, 0.6, 0.4, 0.2, 0.1]
+alpha: [1.0, 0.99, 0.8, 0.6, 0.4, 0.2, 0.01, 0.0]
+# alpha: [0.0]
 # "sum" or "every"
 strategy: sum
 # one sample and one alpha, try sample_times
